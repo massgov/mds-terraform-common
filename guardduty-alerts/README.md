@@ -42,7 +42,7 @@ this module does not create or change its detector or existing notifications.
 
 ```hcl
 module "guardduty_alerts" {
-  source = "github.com/massgov/mds-terraform-common//guardduty-alerts?ref=jimmy/DP-49715/Guard_duty_alerts"
+  source = "git::https://github.com/massgov/mds-terraform-common.git//guardduty-alerts?ref=jimmy%2FDP-49715%2FGuard_duty_alerts"
   name   = "my-guardduty-alerts"
 
   email_recipients = ["security@example.com"]
