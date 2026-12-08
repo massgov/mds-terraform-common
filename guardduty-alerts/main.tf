@@ -1,3 +1,19 @@
+locals {
+  finding_filters = merge(
+    {
+      resource = {
+        resourceType = ["AccessKey"]
+        accessKeyDetails = {
+          userType = sort(tolist(var.user_types))
+        }
+      }
+      severity = [{ numeric = [">=", var.min_severity] }]
+    },
+    length(var.finding_type_prefixes) > 0 ? { type = [for prefix in sort(tolist(var.finding_type_prefixes)) : { prefix = prefix }] } : {},
+    length(var.account_ids) > 0 ? { accountId = sort(tolist(var.account_ids)) } : {},
+  )
+}
+
 # Keep the original activation time across deployments. Updates to findings
 # created before this time must not become new notifications.
 resource "terraform_data" "activation" {
@@ -10,12 +26,14 @@ resource "terraform_data" "activation" {
 
 resource "aws_sns_topic" "findings" {
   name         = var.name
-  display_name = "New GuardDuty Findings"
+  display_name = var.topic_display_name
+  tags         = var.tags
 }
 
 resource "aws_sns_topic" "email" {
   name         = "${var.name}-email"
-  display_name = "New GuardDuty IAM Findings Email"
+  display_name = var.email_topic_display_name
+  tags         = var.tags
 }
 
 resource "aws_sns_topic_subscription" "email" {
@@ -30,6 +48,7 @@ resource "aws_dynamodb_table" "notified_findings" {
   name         = var.name
   billing_mode = "PAY_PER_REQUEST"
   hash_key     = "finding_arn"
+  tags         = var.tags
 
   attribute {
     name = "finding_arn"
@@ -38,17 +57,19 @@ resource "aws_dynamodb_table" "notified_findings" {
 
   # Do not expire IDs: later updates must remain suppressed.
   point_in_time_recovery {
-    enabled = true
+    enabled = var.point_in_time_recovery_enabled
   }
 }
 
 resource "aws_cloudwatch_log_group" "filter" {
   name              = "/aws/lambda/${var.name}"
-  retention_in_days = 30
+  retention_in_days = var.log_retention_in_days
+  tags              = var.tags
 }
 
 resource "aws_iam_role" "filter" {
   name = var.name
+  tags = var.tags
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
@@ -96,18 +117,24 @@ resource "aws_lambda_function" "filter" {
   handler          = "index.handler"
   filename         = data.archive_file.filter.output_path
   source_code_hash = data.archive_file.filter.output_base64sha256
-  timeout          = 30
-  memory_size      = 128
+  timeout          = var.lambda_timeout
+  memory_size      = var.lambda_memory_size
+  tags             = var.tags
 
   # Serialize the lookup/publish/record sequence, including asynchronous retries.
   reserved_concurrent_executions = 1
 
   environment {
     variables = {
-      FINDINGS_TABLE  = aws_dynamodb_table.notified_findings.name
-      TOPIC_ARN       = aws_sns_topic.findings.arn
-      EMAIL_TOPIC_ARN = aws_sns_topic.email.arn
-      ACTIVATED_AT    = terraform_data.activation.output
+      FINDINGS_TABLE        = aws_dynamodb_table.notified_findings.name
+      TOPIC_ARN             = aws_sns_topic.findings.arn
+      EMAIL_TOPIC_ARN       = aws_sns_topic.email.arn
+      ACTIVATED_AT          = terraform_data.activation.output
+      USER_TYPES            = jsonencode(sort(tolist(var.user_types)))
+      MIN_SEVERITY          = tostring(var.min_severity)
+      FINDING_TYPE_PREFIXES = jsonencode(sort(tolist(var.finding_type_prefixes)))
+      ACCOUNT_IDS           = jsonencode(sort(tolist(var.account_ids)))
+      NOTIFICATION_SUBJECT  = var.notification_subject
     }
   }
 
@@ -116,19 +143,14 @@ resource "aws_lambda_function" "filter" {
 
 resource "aws_cloudwatch_event_rule" "findings" {
   name        = var.name
-  description = "Notify Teams and email about new GuardDuty findings for IAM users and assumed roles"
+  description = "Notify Teams and email about new GuardDuty findings matching the configured IAM filters"
+  state       = var.enabled ? "ENABLED" : "DISABLED"
+  tags        = var.tags
 
   event_pattern = jsonencode({
     source        = ["aws.guardduty"]
     "detail-type" = ["GuardDuty Finding"]
-    detail = {
-      resource = {
-        resourceType = ["AccessKey"]
-        accessKeyDetails = {
-          userType = ["IAMUser", "AssumedRole"]
-        }
-      }
-    }
+    detail        = local.finding_filters
   })
 }
 
